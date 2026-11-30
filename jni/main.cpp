@@ -1,5 +1,6 @@
 #include <cstring>
 #include <cstdint>
+#include <strings.h>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -21,9 +22,10 @@ using zygisk::AppSpecializeArgs;
 
 static std::string g_fake_gpu;
 static std::vector<uint8_t> g_fake_drmid;
+static bool g_hide_vivo = false;
 static std::mutex g_hook_mtx;
 
-// ---- 0. 工具：64位十六进制转32字节数组 ----
+// ---- 0. 工具：64位十六进制转32字节数组 & vivo 残留属性匹配 ----
 static int hexNibble(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -41,6 +43,14 @@ static std::vector<uint8_t> hexToBytes(const std::string& hex) {
         out.push_back(static_cast<uint8_t>((hi << 4) | lo));
     }
     return out;
+}
+
+static bool isHiddenVivoProp(const char* name) {
+    if (!name || !*name) return false;
+    return strncmp(name, "ro.vivo.", 8) == 0 ||
+           strcmp(name, "persist.sys.identifierid.supported") == 0 ||
+           strncmp(name, "ro.hardware.bbk", 15) == 0 ||
+           strncmp(name, "ro.product.model.bbk", 20) == 0;
 }
 
 // ---- 1. OpenGL / EGL / Vulkan GPU 伪装 Hook ----
@@ -161,7 +171,66 @@ static int my_AMediaDrm_getPropertyByteArray(void* drm, const char* propertyName
     return fn ? fn(drm, propertyName, propertyValue) : -1;
 }
 
-// ---- 3. 轻量自包含 ELF64 GOT/PLT 改写（仅改数据段指针，不碰 .text 代码段）----
+// ---- 3. 进程内隐藏 vivo 专属属性（仅非 vivo/iQOO 伪装且在白名单内生效，不影响系统服务）----
+static int (*orig_sysprop_get)(const char* name, char* value) = nullptr;
+static int my_sysprop_get(const char* name, char* value) {
+    if (g_hide_vivo && isHiddenVivoProp(name)) {
+        if (value) value[0] = '\0';
+        return 0;
+    }
+    auto fn = orig_sysprop_get
+        ? orig_sysprop_get
+        : reinterpret_cast<decltype(orig_sysprop_get)>(dlsym(RTLD_NEXT, "__system_property_get"));
+    return fn ? fn(name, value) : 0;
+}
+
+static const prop_info* (*orig_sysprop_find)(const char* name) = nullptr;
+static const prop_info* my_sysprop_find(const char* name) {
+    if (g_hide_vivo && isHiddenVivoProp(name)) {
+        return nullptr;
+    }
+    auto fn = orig_sysprop_find
+        ? orig_sysprop_find
+        : reinterpret_cast<decltype(orig_sysprop_find)>(dlsym(RTLD_NEXT, "__system_property_find"));
+    return fn ? fn(name) : nullptr;
+}
+
+static jstring (*orig_SP_native_get)(JNIEnv* env, jclass clazz, jstring keyJ, jstring defJ) = nullptr;
+static jstring my_SP_native_get(JNIEnv* env, jclass clazz, jstring keyJ, jstring defJ) {
+    if (g_hide_vivo && keyJ != nullptr) {
+        const char* key = env->GetStringUTFChars(keyJ, nullptr);
+        bool hide = isHiddenVivoProp(key);
+        if (key) env->ReleaseStringUTFChars(keyJ, key);
+        if (hide) {
+            return defJ ? defJ : env->NewStringUTF("");
+        }
+    }
+    return orig_SP_native_get ? orig_SP_native_get(env, clazz, keyJ, defJ) : defJ;
+}
+
+static jint (*orig_SP_native_get_int)(JNIEnv* env, jclass clazz, jstring keyJ, jint defJ) = nullptr;
+static jint my_SP_native_get_int(JNIEnv* env, jclass clazz, jstring keyJ, jint defJ) {
+    if (g_hide_vivo && keyJ != nullptr) {
+        const char* key = env->GetStringUTFChars(keyJ, nullptr);
+        bool hide = isHiddenVivoProp(key);
+        if (key) env->ReleaseStringUTFChars(keyJ, key);
+        if (hide) return defJ;
+    }
+    return orig_SP_native_get_int ? orig_SP_native_get_int(env, clazz, keyJ, defJ) : defJ;
+}
+
+static jboolean (*orig_SP_native_get_boolean)(JNIEnv* env, jclass clazz, jstring keyJ, jboolean defJ) = nullptr;
+static jboolean my_SP_native_get_boolean(JNIEnv* env, jclass clazz, jstring keyJ, jboolean defJ) {
+    if (g_hide_vivo && keyJ != nullptr) {
+        const char* key = env->GetStringUTFChars(keyJ, nullptr);
+        bool hide = isHiddenVivoProp(key);
+        if (key) env->ReleaseStringUTFChars(keyJ, key);
+        if (hide) return defJ;
+    }
+    return orig_SP_native_get_boolean ? orig_SP_native_get_boolean(env, clazz, keyJ, defJ) : defJ;
+}
+
+// ---- 4. 轻量自包含 ELF64 GOT/PLT 改写（仅改数据段指针，不碰 .text 代码段）----
 static bool patchGotEntry(void** gotSlot, void* newFn, void** outOrig) {
     if (!gotSlot || *gotSlot == newFn) return false;
     uintptr_t pageSize = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
@@ -244,6 +313,13 @@ static int phdrCallback(struct dl_phdr_info* info, size_t, void*) {
             if (!g_fake_drmid.empty() && strcmp(name, "AMediaDrm_getPropertyByteArray") == 0) {
                 patchGotEntry(slot, (void*)my_AMediaDrm_getPropertyByteArray, (void**)&orig_AMediaDrm_getPropertyByteArray);
             }
+            if (g_hide_vivo) {
+                if (strcmp(name, "__system_property_get") == 0) {
+                    patchGotEntry(slot, (void*)my_sysprop_get, (void**)&orig_sysprop_get);
+                } else if (strcmp(name, "__system_property_find") == 0) {
+                    patchGotEntry(slot, (void*)my_sysprop_find, (void**)&orig_sysprop_find);
+                }
+            }
         }
     };
 
@@ -257,7 +333,7 @@ static void patchLoadedGameLibs() {
     dl_iterate_phdr(phdrCallback, nullptr);
 }
 
-// ---- 4. 拦截 dlopen / android_dlopen_ext，在游戏引擎 .so 加载完成后自动补挂 GOT ----
+// ---- 5. 拦截 dlopen / android_dlopen_ext，在应用 .so 加载完成后自动补挂 GOT ----
 static void* (*orig_android_dlopen_ext)(const char* filename, int flag, const void* extinfo) = nullptr;
 static void* my_android_dlopen_ext(const char* filename, int flag, const void* extinfo) {
     void* handle = orig_android_dlopen_ext ? orig_android_dlopen_ext(filename, flag, extinfo) : nullptr;
@@ -291,7 +367,7 @@ static void hookLibByName(Api* api, const char* libName, const char* sym, void* 
     }
 }
 
-// ---- 5. Root Companion：联动 sys_display_opt 配置、白名单与 DRM ID ----
+// ---- 6. Root Companion：联动 sys_display_opt 配置、白名单、DRM ID 与 vivo 属性隐藏 ----
 static std::string trim(const std::string& s) {
     size_t b = s.find_first_not_of(" \t\r\n");
     if (b == std::string::npos) return "";
@@ -339,6 +415,7 @@ static void companion_handler(int fd) {
 
     std::string target_gpu;
     std::string target_drmid;
+    std::string hide_vivo = "0";
     if (in_wl) {
         if (soc_on) {
             char soc[PROP_VALUE_MAX] = {0};
@@ -349,13 +426,19 @@ static void companion_handler(int fd) {
         if (drmid_on && drmid_hex.size() == 64) {
             target_drmid = drmid_hex;
         }
+        char brand[PROP_VALUE_MAX] = {0};
+        __system_property_get("ro.product.brand", brand);
+        if (brand[0] != '\0' && strcasecmp(brand, "vivo") != 0 && strcasecmp(brand, "iQOO") != 0) {
+            hide_vivo = "1";
+        }
     }
 
     writeStr(fd, target_gpu);
     writeStr(fd, target_drmid);
+    writeStr(fd, hide_vivo);
 }
 
-// ---- 6. Zygisk 模块入口 ----
+// ---- 7. Zygisk 模块入口 ----
 class SysDispGpuSpoof : public zygisk::ModuleBase {
 public:
     void onLoad(Api* api, JNIEnv* env) override {
@@ -374,16 +457,18 @@ public:
             g_fake_gpu = readStr(fd, 128);
             std::string drmHex = readStr(fd, 128);
             if (!drmHex.empty()) g_fake_drmid = hexToBytes(drmHex);
+            std::string hv = readStr(fd, 8);
+            g_hide_vivo = (hv == "1");
             close(fd);
         }
 
-        if (g_fake_gpu.empty() && g_fake_drmid.empty()) {
+        if (g_fake_gpu.empty() && g_fake_drmid.empty() && !g_hide_vivo) {
             api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
         }
     }
 
     void postAppSpecialize(const AppSpecializeArgs*) override {
-        if (g_fake_gpu.empty() && g_fake_drmid.empty()) return;
+        if (g_fake_gpu.empty() && g_fake_drmid.empty() && !g_hide_vivo) return;
 
         // 1. Java 层 Widevine MediaDrm.getPropertyByteArray Hook
         if (!g_fake_drmid.empty()) {
@@ -394,7 +479,20 @@ public:
             orig_MediaDrm_getPropertyByteArray = reinterpret_cast<decltype(orig_MediaDrm_getPropertyByteArray)>(methods[0].fnPtr);
         }
 
-        // 2. 拦截调用方加载引擎 .so 的入口（延迟补挂 GPU 与 NDK AMediaDrm）
+        // 2. Java 层 SystemProperties 隐藏 vivo 专属属性（仅白名单非 vivo 伪装进程生效）
+        if (g_hide_vivo) {
+            JNINativeMethod spMethods[] = {
+                {"native_get", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", (void*)my_SP_native_get},
+                {"native_get_int", "(Ljava/lang/String;I)I", (void*)my_SP_native_get_int},
+                {"native_get_boolean", "(Ljava/lang/String;Z)Z", (void*)my_SP_native_get_boolean}
+            };
+            api->hookJniNativeMethods(env, "android/os/SystemProperties", spMethods, 3);
+            orig_SP_native_get = reinterpret_cast<decltype(orig_SP_native_get)>(spMethods[0].fnPtr);
+            orig_SP_native_get_int = reinterpret_cast<decltype(orig_SP_native_get_int)>(spMethods[1].fnPtr);
+            orig_SP_native_get_boolean = reinterpret_cast<decltype(orig_SP_native_get_boolean)>(spMethods[2].fnPtr);
+        }
+
+        // 3. 拦截调用方加载应用/引擎 .so 的入口（延迟补挂 GPU、NDK AMediaDrm 与 Native 属性隐藏）
         hookLibByName(api, "libnativeloader.so", "android_dlopen_ext", (void*)my_android_dlopen_ext, (void**)&orig_android_dlopen_ext);
         hookLibByName(api, "libart.so", "dlopen", (void*)my_dlopen, (void**)&orig_dlopen);
         if (!g_fake_gpu.empty()) {
@@ -402,7 +500,7 @@ public:
         }
         api->pltHookCommit();
 
-        // 3. 扫描当前已加载库
+        // 4. 扫描当前已加载库
         patchLoadedGameLibs();
     }
 

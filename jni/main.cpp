@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <fstream>
 #include <string>
+#include <vector>
 #include <mutex>
 #include <unistd.h>
 #include <dlfcn.h>
@@ -19,9 +20,30 @@ using zygisk::Api;
 using zygisk::AppSpecializeArgs;
 
 static std::string g_fake_gpu;
+static std::vector<uint8_t> g_fake_drmid;
 static std::mutex g_hook_mtx;
 
-// ---- 1. OpenGL / EGL / Vulkan Hook 回调 ----
+// ---- 0. 工具：64位十六进制转32字节数组 ----
+static int hexNibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static std::vector<uint8_t> hexToBytes(const std::string& hex) {
+    std::vector<uint8_t> out;
+    if (hex.size() < 32 || (hex.size() % 2) != 0) return out;
+    out.reserve(hex.size() / 2);
+    for (size_t i = 0; i < hex.size(); i += 2) {
+        int hi = hexNibble(hex[i]);
+        int lo = hexNibble(hex[i + 1]);
+        if (hi < 0 || lo < 0) { out.clear(); return out; }
+        out.push_back(static_cast<uint8_t>((hi << 4) | lo));
+    }
+    return out;
+}
+
+// ---- 1. OpenGL / EGL / Vulkan GPU 伪装 Hook ----
 static const GLubyte* (*orig_glGetString)(GLenum name) = nullptr;
 static const GLubyte* my_glGetString(GLenum name) {
     if (name == GL_RENDERER && !g_fake_gpu.empty()) {
@@ -103,7 +125,43 @@ static PFN_vkVoidFunction my_vkGetInstanceProcAddr(void* instance, const char* p
     return res;
 }
 
-// ---- 2. 轻量自包含 ELF64 GOT/PLT 改写（仅改数据段指针，不碰 .text 代码段）----
+// ---- 2. Widevine DRM ID 伪装 Hook (Java MediaDrm + NDK AMediaDrm) ----
+static jbyteArray (*orig_MediaDrm_getPropertyByteArray)(JNIEnv* env, jobject thiz, jstring jPropName) = nullptr;
+static jbyteArray my_MediaDrm_getPropertyByteArray(JNIEnv* env, jobject thiz, jstring jPropName) {
+    if (!g_fake_drmid.empty() && jPropName != nullptr) {
+        const char* prop = env->GetStringUTFChars(jPropName, nullptr);
+        bool isDrmId = (prop != nullptr && strcmp(prop, "deviceUniqueId") == 0);
+        if (prop) env->ReleaseStringUTFChars(jPropName, prop);
+        if (isDrmId) {
+            jbyteArray arr = env->NewByteArray(static_cast<jsize>(g_fake_drmid.size()));
+            if (arr) {
+                env->SetByteArrayRegion(arr, 0, static_cast<jsize>(g_fake_drmid.size()),
+                                        reinterpret_cast<const jbyte*>(g_fake_drmid.data()));
+                return arr;
+            }
+        }
+    }
+    return orig_MediaDrm_getPropertyByteArray ? orig_MediaDrm_getPropertyByteArray(env, thiz, jPropName) : nullptr;
+}
+
+struct AMediaDrmByteArrayStub {
+    const uint8_t* ptr;
+    size_t length;
+};
+static int (*orig_AMediaDrm_getPropertyByteArray)(void* drm, const char* propertyName, AMediaDrmByteArrayStub* propertyValue) = nullptr;
+static int my_AMediaDrm_getPropertyByteArray(void* drm, const char* propertyName, AMediaDrmByteArrayStub* propertyValue) {
+    if (!g_fake_drmid.empty() && propertyName && strcmp(propertyName, "deviceUniqueId") == 0 && propertyValue) {
+        propertyValue->ptr = g_fake_drmid.data();
+        propertyValue->length = g_fake_drmid.size();
+        return 0; // AMEDIA_OK
+    }
+    auto fn = orig_AMediaDrm_getPropertyByteArray
+        ? orig_AMediaDrm_getPropertyByteArray
+        : reinterpret_cast<decltype(orig_AMediaDrm_getPropertyByteArray)>(dlsym(RTLD_NEXT, "AMediaDrm_getPropertyByteArray"));
+    return fn ? fn(drm, propertyName, propertyValue) : -1;
+}
+
+// ---- 3. 轻量自包含 ELF64 GOT/PLT 改写（仅改数据段指针，不碰 .text 代码段）----
 static bool patchGotEntry(void** gotSlot, void* newFn, void** outOrig) {
     if (!gotSlot || *gotSlot == newFn) return false;
     uintptr_t pageSize = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
@@ -170,16 +228,21 @@ static int phdrCallback(struct dl_phdr_info* info, size_t, void*) {
             const char* name = strtab + symtab[symIdx].st_name;
             void** slot = reinterpret_cast<void**>(info->dlpi_addr + table[i].r_offset);
 
-            if (strcmp(name, "glGetString") == 0) {
-                patchGotEntry(slot, (void*)my_glGetString, (void**)&orig_glGetString);
-            } else if (strcmp(name, "eglGetProcAddress") == 0) {
-                patchGotEntry(slot, (void*)my_eglGetProcAddress, (void**)&orig_eglGetProcAddress);
-            } else if (strcmp(name, "vkGetPhysicalDeviceProperties") == 0) {
-                patchGotEntry(slot, (void*)my_vkGetProps, (void**)&orig_vkGetProps);
-            } else if (strcmp(name, "vkGetPhysicalDeviceProperties2") == 0) {
-                patchGotEntry(slot, (void*)my_vkGetProps2, (void**)&orig_vkGetProps2);
-            } else if (strcmp(name, "vkGetInstanceProcAddr") == 0) {
-                patchGotEntry(slot, (void*)my_vkGetInstanceProcAddr, (void**)&orig_vkGetInstanceProcAddr);
+            if (!g_fake_gpu.empty()) {
+                if (strcmp(name, "glGetString") == 0) {
+                    patchGotEntry(slot, (void*)my_glGetString, (void**)&orig_glGetString);
+                } else if (strcmp(name, "eglGetProcAddress") == 0) {
+                    patchGotEntry(slot, (void*)my_eglGetProcAddress, (void**)&orig_eglGetProcAddress);
+                } else if (strcmp(name, "vkGetPhysicalDeviceProperties") == 0) {
+                    patchGotEntry(slot, (void*)my_vkGetProps, (void**)&orig_vkGetProps);
+                } else if (strcmp(name, "vkGetPhysicalDeviceProperties2") == 0) {
+                    patchGotEntry(slot, (void*)my_vkGetProps2, (void**)&orig_vkGetProps2);
+                } else if (strcmp(name, "vkGetInstanceProcAddr") == 0) {
+                    patchGotEntry(slot, (void*)my_vkGetInstanceProcAddr, (void**)&orig_vkGetInstanceProcAddr);
+                }
+            }
+            if (!g_fake_drmid.empty() && strcmp(name, "AMediaDrm_getPropertyByteArray") == 0) {
+                patchGotEntry(slot, (void*)my_AMediaDrm_getPropertyByteArray, (void**)&orig_AMediaDrm_getPropertyByteArray);
             }
         }
     };
@@ -194,7 +257,7 @@ static void patchLoadedGameLibs() {
     dl_iterate_phdr(phdrCallback, nullptr);
 }
 
-// ---- 3. 拦截 dlopen / android_dlopen_ext，在游戏引擎 .so 加载完成后自动补挂 GOT ----
+// ---- 4. 拦截 dlopen / android_dlopen_ext，在游戏引擎 .so 加载完成后自动补挂 GOT ----
 static void* (*orig_android_dlopen_ext)(const char* filename, int flag, const void* extinfo) = nullptr;
 static void* my_android_dlopen_ext(const char* filename, int flag, const void* extinfo) {
     void* handle = orig_android_dlopen_ext ? orig_android_dlopen_ext(filename, flag, extinfo) : nullptr;
@@ -228,7 +291,7 @@ static void hookLibByName(Api* api, const char* libName, const char* sym, void* 
     }
 }
 
-// ---- 4. Root Companion：联动 sys_display_opt 配置与白名单 ----
+// ---- 5. Root Companion：联动 sys_display_opt 配置、白名单与 DRM ID ----
 static std::string trim(const std::string& s) {
     size_t b = s.find_first_not_of(" \t\r\n");
     if (b == std::string::npos) return "";
@@ -236,44 +299,63 @@ static std::string trim(const std::string& s) {
     return s.substr(b, e - b + 1);
 }
 
-static void companion_handler(int fd) {
-    uint32_t len = 0;
-    if (read(fd, &len, sizeof(len)) != sizeof(len) || len == 0 || len > 256) return;
-    std::string pkg(len, '\0');
-    if (read(fd, pkg.data(), len) != static_cast<ssize_t>(len)) return;
+static void writeStr(int fd, const std::string& s) {
+    uint32_t len = static_cast<uint32_t>(s.size());
+    write(fd, &len, sizeof(len));
+    if (len > 0) write(fd, s.data(), len);
+}
 
-    bool spoof_on = false, soc_on = false;
+static std::string readStr(int fd, uint32_t maxLen) {
+    uint32_t len = 0;
+    if (read(fd, &len, sizeof(len)) != sizeof(len) || len == 0 || len > maxLen) return "";
+    std::string s(len, '\0');
+    if (read(fd, s.data(), len) != static_cast<ssize_t>(len)) return "";
+    return s;
+}
+
+static void companion_handler(int fd) {
+    std::string pkg = readStr(fd, 256);
+    if (pkg.empty()) return;
+
+    bool spoof_on = false, soc_on = false, drmid_on = false;
+    std::string drmid_hex;
     std::ifstream cfg("/data/adb/sys_display_opt/config.conf");
     std::string line;
     while (std::getline(cfg, line)) {
         line = trim(line);
         if (line == "SPOOF_ENABLED=1") spoof_on = true;
         else if (line == "SPOOF_SOC=1") soc_on = true;
+        else if (line == "SPOOF_DRMID=1") drmid_on = true;
+        else if (line.rfind("DRMID_HEX=", 0) == 0) drmid_hex = trim(line.substr(10));
     }
 
     bool in_wl = false;
-    if (spoof_on && soc_on) {
+    if (spoof_on) {
         std::ifstream wl("/data/adb/sys_display_opt/whitelist.txt");
         while (std::getline(wl, line)) {
             if (trim(line) == pkg) { in_wl = true; break; }
         }
     }
 
-    // SM8750 (如一加 15 / PLQ110) 与物理 Adreno 830 天生一致，返回空字符串触发自动卸载实现零注入
     std::string target_gpu;
+    std::string target_drmid;
     if (in_wl) {
-        char soc[PROP_VALUE_MAX] = {0};
-        __system_property_get("ro.soc.model", soc);
-        if (strcmp(soc, "SM8850") == 0) target_gpu = "Adreno (TM) 840";
-        else if (strcmp(soc, "SM8975") == 0) target_gpu = "Adreno (TM) 850";
+        if (soc_on) {
+            char soc[PROP_VALUE_MAX] = {0};
+            __system_property_get("ro.soc.model", soc);
+            if (strcmp(soc, "SM8850") == 0) target_gpu = "Adreno (TM) 840";
+            else if (strcmp(soc, "SM8975") == 0) target_gpu = "Adreno (TM) 850";
+        }
+        if (drmid_on && drmid_hex.size() == 64) {
+            target_drmid = drmid_hex;
+        }
     }
 
-    uint32_t out_len = static_cast<uint32_t>(target_gpu.size());
-    write(fd, &out_len, sizeof(out_len));
-    if (out_len > 0) write(fd, target_gpu.data(), out_len);
+    writeStr(fd, target_gpu);
+    writeStr(fd, target_drmid);
 }
 
-// ---- 5. Zygisk 模块入口 ----
+// ---- 6. Zygisk 模块入口 ----
 class SysDispGpuSpoof : public zygisk::ModuleBase {
 public:
     void onLoad(Api* api, JNIEnv* env) override {
@@ -288,33 +370,39 @@ public:
 
         int fd = api->connectCompanion();
         if (fd >= 0 && !pkg_str.empty()) {
-            uint32_t len = static_cast<uint32_t>(pkg_str.size());
-            write(fd, &len, sizeof(len));
-            write(fd, pkg_str.data(), len);
-            uint32_t out_len = 0;
-            if (read(fd, &out_len, sizeof(out_len)) == sizeof(out_len) && out_len > 0 && out_len < 128) {
-                g_fake_gpu.resize(out_len);
-                if (read(fd, g_fake_gpu.data(), out_len) != static_cast<ssize_t>(out_len)) {
-                    g_fake_gpu.clear();
-                }
-            }
+            writeStr(fd, pkg_str);
+            g_fake_gpu = readStr(fd, 128);
+            std::string drmHex = readStr(fd, 128);
+            if (!drmHex.empty()) g_fake_drmid = hexToBytes(drmHex);
             close(fd);
         }
 
-        if (g_fake_gpu.empty()) {
+        if (g_fake_gpu.empty() && g_fake_drmid.empty()) {
             api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
         }
     }
 
     void postAppSpecialize(const AppSpecializeArgs*) override {
-        if (g_fake_gpu.empty()) return;
-        // 1. 拦截调用方加载引擎 .so 的入口（支持延迟加载的 libUE4.so / libUnreal.so）
+        if (g_fake_gpu.empty() && g_fake_drmid.empty()) return;
+
+        // 1. Java 层 Widevine MediaDrm.getPropertyByteArray Hook
+        if (!g_fake_drmid.empty()) {
+            JNINativeMethod methods[] = {
+                {"getPropertyByteArray", "(Ljava/lang/String;)[B", (void*)my_MediaDrm_getPropertyByteArray}
+            };
+            api->hookJniNativeMethods(env, "android/media/MediaDrm", methods, 1);
+            orig_MediaDrm_getPropertyByteArray = reinterpret_cast<decltype(orig_MediaDrm_getPropertyByteArray)>(methods[0].fnPtr);
+        }
+
+        // 2. 拦截调用方加载引擎 .so 的入口（延迟补挂 GPU 与 NDK AMediaDrm）
         hookLibByName(api, "libnativeloader.so", "android_dlopen_ext", (void*)my_android_dlopen_ext, (void**)&orig_android_dlopen_ext);
         hookLibByName(api, "libart.so", "dlopen", (void*)my_dlopen, (void**)&orig_dlopen);
-        // 2. 拦截 Java 层 GLES20.glGetString 调用方
-        hookLibByName(api, "libandroid_runtime.so", "glGetString", (void*)my_glGetString, (void**)&orig_glGetString);
+        if (!g_fake_gpu.empty()) {
+            hookLibByName(api, "libandroid_runtime.so", "glGetString", (void*)my_glGetString, (void**)&orig_glGetString);
+        }
         api->pltHookCommit();
-        // 3. 顺手扫描已加载的库
+
+        // 3. 扫描当前已加载库
         patchLoadedGameLibs();
     }
 
